@@ -26,9 +26,9 @@ async function generateYml() {
   // Configure platforms
   const platforms = {
     mac: {
-      fileIn: `${macAppName}-darwin-arm64-${version}.zip`,
-      fileOut: sanitizeName(`${macAppName}-darwin-arm64-${version}.zip`),
-      path: path.join(__dirname, '../out/make/zip/darwin/arm64'),
+      fileIn: `${macAppName}-darwin-universal-${version}.zip`,
+      fileOut: sanitizeName(`${macAppName}-darwin-universal-${version}.zip`),
+      path: path.join(__dirname, '../out/make/zip/darwin/universal'),
       ymlName: 'latest-mac.yml'
     },
     windows: {

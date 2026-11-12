@@ -1,17 +1,18 @@
 {
   "name": "NDP3 Digital",
   "productName": "NDP3 Digital",
-  "version": "2.0.111",
+  "version": "2.0.112",
   "description": "NDP3 Digital",
   "main": "src/main.js",
   "scripts": {
     "start": "electron-forge start",
     "package": "electron-forge package",
     "make": "electron-forge make",
+    "make:mac": "electron-forge make --platform=darwin --arch=universal",
     "make:debug": "DEBUG=electron-forge:* electron-forge make",
     "generate-yml": "node scripts/generate-yml.js",
     "upload-yml": "node scripts/upload-yml.js",
-    "publish-mac": "electron-forge publish && sleep 5 && npm run generate-yml && npm run upload-yml",
+    "publish-mac": "electron-forge publish --platform=darwin --arch=universal && sleep 5 && npm run generate-yml && npm run upload-yml",
     "publish-win": "electron-forge publish && timeout /t 5 /nobreak && npm run generate-yml && npm run upload-yml",
     "lint": "echo \"No linting configured\""
   },
@@ -22,7 +23,6 @@
   },
   "license": "MIT",
   "dependencies": {
-    "@electron-forge/maker-wix": "^7.8.1",
     "electron-log": "^5.4.2",
     "electron-squirrel-startup": "^1.0.1",
     "electron-updater": "^6.6.2",
@@ -34,6 +34,7 @@
     "@electron-forge/maker-dmg": "^7.8.1",
     "@electron-forge/maker-rpm": "^7.8.1",
     "@electron-forge/maker-squirrel": "^7.8.1",
+    "@electron-forge/maker-wix": "^7.8.1",
     "@electron-forge/maker-zip": "^7.8.1",
     "@electron-forge/plugin-auto-unpack-natives": "^7.8.2",
     "@electron-forge/plugin-fuses": "^7.8.2",

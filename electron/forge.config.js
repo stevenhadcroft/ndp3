@@ -60,7 +60,10 @@ module.exports = {
 
     // Build-only files that must not ship inside the app. .env holds secrets;
     // the rest are build tooling. Paths are relative to this folder.
+    // Setting `ignore` replaces Forge's default, which excluded the out/ build folder,
+    // so it must be listed here too or old builds and DMGs get packed into app.asar.
     ignore: [
+      /^\/out(\/|$)/,
       /^\/\.env/,
       /^\/\.gitignore$/,
       /^\/forge\.config.*\.js$/,

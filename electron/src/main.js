@@ -12,6 +12,49 @@ const { promises: fs } = require('fs');
 // Must run before anything (electron-log, usersRoot below) reads userData.
 app.setPath('userData', path.join(app.getPath('appData'), 'NDP3 Speech Builder'));
 
+// Aptabase analytics (anonymous, EU-hosted). Must be initialised before the
+// app is ready. The renderer sends events through preload's trackEvent, which
+// the SDK receives on the 'aptabase:trackEvent' IPC channel. Events from
+// unpackaged (npm start) runs are flagged as debug in the Aptabase dashboard.
+// Never put personal data (names, emails, licence keys, project names) in events.
+// The app key comes from APTABASE_APP_KEY in electron/.env, copied into
+// src/app-config.json at build time (see forge.config.js). Falls back to the
+// production key.
+const appConfig = readAppConfig();
+const { initialize: initAnalytics, trackEvent } = require('@aptabase/electron/main');
+const APTABASE_APP_KEY = appConfig.APTABASE_APP_KEY || 'A-EU-3358488544';
+initAnalytics(APTABASE_APP_KEY);
+trackEvent('app_started');
+
+// Update analytics helpers. Error messages can contain file paths, so the
+// user's home folder (which includes their account name) is replaced by '~'.
+function analyticsErrorMessage(err) {
+  const home = require('node:os').homedir();
+  return String(err?.message || err || 'Unknown error').split(home).join('~').slice(0, 200);
+}
+function trackUpdateError(stage, err, version) {
+  trackEvent('update_error', { stage, message: analyticsErrorMessage(err), ...(version ? { version: String(version) } : {}) });
+}
+// Resolves once the event is sent (or after timeoutMs), so it can go out
+// before the app quits to install an update.
+function trackEventBeforeQuit(name, props, timeoutMs = 1500) {
+  return Promise.race([trackEvent(name, props), new Promise((r) => setTimeout(r, timeoutMs))]).catch(() => {});
+}
+
+// Confirms an update actually installed: compare this launch's version with
+// the one recorded on the previous launch.
+try {
+  const versionFile = path.join(app.getPath('userData'), 'last-run-version.txt');
+  const currentVersion = app.getVersion();
+  const previousVersion = fsSync.existsSync(versionFile) ? fsSync.readFileSync(versionFile, 'utf8').trim() : '';
+  if (previousVersion && previousVersion !== currentVersion) {
+    trackEvent('app_updated', { from: previousVersion, to: currentVersion });
+  }
+  if (previousVersion !== currentVersion) fsSync.writeFileSync(versionFile, currentVersion);
+} catch (error) {
+  log.warn('Could not record app version for update analytics:', error);
+}
+
 const MY_IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.gif', '.webp'];
 
 //-----------------------------------------------
@@ -51,31 +94,21 @@ const sendToRenderer = (channel, payload) => {
   }
 };
 
-// Reads GITHUB_OWNER/GITHUB_REPO from .env without the 'dotenv' package - dotenv is a
-// devDependency so electron-forge prunes it from packaged builds, require('dotenv') would
-// crash at runtime. Falls back to the known-correct values if .env isn't present.
-function readEnvFile(filePath) {
-  const result = {};
+// Public runtime settings (update feed repo, analytics key), written from .env by
+// forge.config.js when the app is started or built. The packaged app never
+// contains .env itself - it holds build secrets. Missing file -> defaults.
+function readAppConfig() {
   try {
-    const content = fsSync.readFileSync(filePath, 'utf8');
-    for (const line of content.split('\n')) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const eq = trimmed.indexOf('=');
-      if (eq === -1) continue;
-      result[trimmed.slice(0, eq).trim()] = trimmed.slice(eq + 1).trim();
-    }
+    return JSON.parse(fsSync.readFileSync(path.join(__dirname, 'app-config.json'), 'utf8'));
   } catch (err) {
-    // .env not present/readable - caller falls back to defaults
+    return {};
   }
-  return result;
 }
 
 // Must match where electron-forge/publisher-github actually publishes releases
 // (GITHUB_OWNER/GITHUB_REPO in .env at build time) - NOT the repo the app was originally named after.
-const envConfig = readEnvFile(path.join(__dirname, '..', '.env'));
-const UPDATE_FEED_OWNER = envConfig.GITHUB_OWNER || 'ndp3speechbuilder';
-const UPDATE_FEED_REPO = envConfig.GITHUB_REPO || 'ndp3digital';
+const UPDATE_FEED_OWNER = appConfig.GITHUB_OWNER || 'ndp3speechbuilder';
+const UPDATE_FEED_REPO = appConfig.GITHUB_REPO || 'ndp3digital';
 
 const isWindows = process.platform === 'win32';
 let checkForUpdates;
@@ -90,6 +123,9 @@ if (isWindows) {
     dialog,
     log,
     sendToRenderer,
+    trackEvent,
+    trackUpdateError,
+    trackEventBeforeQuit,
     owner: UPDATE_FEED_OWNER,
     repo: UPDATE_FEED_REPO,
   });
@@ -110,6 +146,7 @@ if (isWindows) {
   autoUpdater.on('update-available', (info) => {
     log.info('Update available:', info);
     updateInfo = info; // Store the update info
+    trackEvent('update_available', { version: String(info.version) });
 
     const dialogOpts = {
       type: 'info',
@@ -120,6 +157,7 @@ if (isWindows) {
     };
 
     dialog.showMessageBox(dialogOpts).then(({ response }) => {
+      trackEvent('update_prompt', { version: String(info.version), choice: response === 0 ? 'download' : 'later' });
       if (response === 0) {
         // User clicked Download
         downloadInProgress = true;
@@ -141,6 +179,7 @@ if (isWindows) {
 
   autoUpdater.on('error', (err) => {
     log.error('Update error:', err);
+    trackUpdateError(downloadInProgress ? 'download' : 'check', err, updateInfo?.version);
 
     // Tell renderer to clear the progress UI if a download was running
     if (downloadInProgress) {
@@ -160,6 +199,7 @@ if (isWindows) {
   autoUpdater.on('update-downloaded', (info) => {
     log.info('Update downloaded:', info);
     downloadInProgress = false;
+    trackEvent('update_downloaded', { version: String(info.version) });
     const dialogOpts = {
       type: 'info',
       buttons: ['Install Now'], // , 'Later'
@@ -169,7 +209,9 @@ if (isWindows) {
     };
     dialog.showMessageBox(dialogOpts).then(({ response }) => {
       if (response === 0) {
-        autoUpdater.quitAndInstall();
+        trackEventBeforeQuit('update_install', { version: String(info.version) }).then(() => {
+          autoUpdater.quitAndInstall();
+        });
       }
     });
   });
@@ -380,6 +422,7 @@ function setupIPC() {
   ipcMain.removeHandler('call-print');
   ipcMain.removeHandler('close-app');
   ipcMain.removeHandler('get-version');
+  ipcMain.removeHandler('get-diagnostics');
   ipcMain.removeHandler('save-project');
   ipcMain.removeHandler('load-project');
   ipcMain.removeHandler('delete-project');
@@ -413,6 +456,54 @@ function setupIPC() {
   
   ipcMain.handle('get-version', () => {
     return app.getVersion();
+  });
+
+  // Snapshot for the Diagnostics panel (side menu): system RAM, memory per
+  // Electron process and GPU status - to help investigate reports such as
+  // PDF images not rendering on some Windows machines.
+  ipcMain.handle('get-diagnostics', async () => {
+    const os = require('node:os');
+    let gpuInfo = null;
+    try {
+      gpuInfo = await app.getGPUInfo('basic');
+    } catch (error) {
+      gpuInfo = { error: error.message };
+    }
+    const cpus = os.cpus();
+    return {
+      collectedAt: new Date().toISOString(),
+      app: {
+        version: app.getVersion(),
+        electron: process.versions.electron,
+        chrome: process.versions.chrome,
+        uptimeSeconds: Math.round(process.uptime()),
+      },
+      system: {
+        platform: process.platform,
+        arch: process.arch,
+        osRelease: os.release(),
+        osVersion: typeof os.version === 'function' ? os.version() : '',
+        cpuModel: cpus[0]?.model ?? '',
+        cpuCount: cpus.length,
+        totalMemBytes: os.totalmem(),
+        freeMemBytes: os.freemem(),
+        // KB; includes swap figures on Windows/Linux
+        systemMemoryInfoKB: process.getSystemMemoryInfo(),
+      },
+      // memory figures are in KB (workingSetSize, peakWorkingSetSize, privateBytes on Windows)
+      processes: app.getAppMetrics().map((m) => ({
+        pid: m.pid,
+        type: m.type,
+        name: m.name || m.serviceName || '',
+        memoryKB: m.memory,
+        cpuPercent: m.cpu?.percentCPUUsage,
+      })),
+      gpu: {
+        // e.g. 2d_canvas: 'enabled' (GPU) vs 'unavailable_software'
+        featureStatus: app.getGPUFeatureStatus(),
+        info: gpuInfo,
+      },
+    };
   });
 
   // The pdf-viewer iframe runs its own bundle loaded via file://, where the

@@ -111,7 +111,7 @@ function psQuote(value) {
 
 // Waits for this process to exit, then runs the MSI silently (per-user install mode needs
 // no elevation) and relaunches the app - mirroring what an NSIS/Squirrel updater does internally.
-function installMsiAndRelaunch({ msiPath, log, app }) {
+function installMsiAndRelaunch({ msiPath, log, app, onError }) {
   // The WiX MSI installs to <root>\app-<version>\ with a launcher exe in <root>. The upgrade
   // removes the current app-<version> folder, so relaunch via the root launcher instead of
   // process.execPath, and pass the root back in so a custom install folder is kept.
@@ -159,6 +159,7 @@ function installMsiAndRelaunch({ msiPath, log, app }) {
   });
   launcher.on('error', (err) => {
     log.error('Failed to launch MSI updater:', err);
+    onError?.(err);
     app.quit();
   });
   launcher.on('exit', (code) => {
@@ -167,7 +168,8 @@ function installMsiAndRelaunch({ msiPath, log, app }) {
   });
 }
 
-function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, owner, repo }) {
+// trackEvent/trackUpdateError/trackEventBeforeQuit are the analytics helpers from main.js.
+function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, trackEvent, trackUpdateError, trackEventBeforeQuit, owner, repo }) {
   let downloadInProgress = false;
 
   async function downloadAndInstall(msiAsset, ymlInfo) {
@@ -184,6 +186,7 @@ function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, owner, repo }
       }
 
       downloadInProgress = false;
+      trackEvent('update_downloaded', { version: String(ymlInfo.version) });
 
       const { response } = await dialog.showMessageBox({
         type: 'info',
@@ -194,11 +197,13 @@ function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, owner, repo }
       });
 
       if (response === 0) {
-        installMsiAndRelaunch({ msiPath: destPath, log, app });
+        await trackEventBeforeQuit('update_install', { version: String(ymlInfo.version) });
+        installMsiAndRelaunch({ msiPath: destPath, log, app, onError: (err) => trackUpdateError('install', err, ymlInfo.version) });
       }
     } catch (err) {
       downloadInProgress = false;
       log.error('MSI update download/install failed:', err);
+      trackUpdateError(/checksum/i.test(err?.message || '') ? 'checksum' : 'download', err, ymlInfo.version);
       sendToRenderer('update-error', { message: err.message || 'Unknown error' });
       dialog.showMessageBox({
         type: 'error',
@@ -246,6 +251,7 @@ function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, owner, repo }
       }
 
       log.info('Update available:', ymlInfo);
+      trackEvent('update_available', { version: String(ymlInfo.version) });
 
       const { response } = await dialog.showMessageBox({
         type: 'info',
@@ -255,12 +261,14 @@ function initWindowsMsiUpdater({ app, dialog, log, sendToRenderer, owner, repo }
         detail: 'Would you like to download the update?',
       });
 
+      trackEvent('update_prompt', { version: String(ymlInfo.version), choice: response === 0 ? 'download' : 'later' });
       if (response !== 0) return;
 
       downloadInProgress = true;
       await downloadAndInstall(msiAsset, ymlInfo);
     } catch (err) {
       log.error('MSI update check failed:', err);
+      trackUpdateError('check', err);
     }
   };
 }

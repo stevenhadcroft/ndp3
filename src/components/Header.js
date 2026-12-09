@@ -6,6 +6,7 @@ import uiStyles from "../styles/ui.module.css";
 import { PDF_VIEWERS, getUnlockStates } from "../constants";
 
 import { setMenuOpen } from "../features/viewSlice";
+import { track } from "../services/analytics";
 
 const styleModules = { ...buttonStyles, ...menuStyles, ...uiStyles };
 const cx = makeCx(styleModules);
@@ -30,6 +31,7 @@ const Header = (props) => {
     : null;
 
   const onMenuOpen = () => {
+    if (!view.showMenuPopup) track("menu_opened", { source: "header" });
     dispatch(setMenuOpen(!view.showMenuPopup));
   };
 

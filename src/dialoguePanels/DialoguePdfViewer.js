@@ -4,6 +4,7 @@ import { cx } from '../styles';
 import { cancelMode, setMenuOpen } from '../features/viewSlice';
 import { PDF_VIEWERS, getUnlockStates } from '../constants';
 import DraggablePanel from './DraggablePanel';
+import { track } from '../services/analytics';
 
 const isElectron = !!window.electronAPI;
 
@@ -34,6 +35,7 @@ const DialoguePdfViewer = ({ file, title }) => {
 			}
 
 			if (msg.type === 'ndp3-pdf-viewer-open-menu') {
+				track('menu_opened', { source: 'pdf_viewer' });
 				dispatch(setMenuOpen(true));
 				return;
 			}

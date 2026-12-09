@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useSelector, useDispatch } from "react-redux";
 import { eMode, PDF_VIEWERS, getUnlockStates } from "../constants";
 import { makeCx } from "../styles";
@@ -13,9 +13,11 @@ import {
   cancelMode,
   setUserIsAuth,
   setUnlockCount,
+  setGeneric,
 } from "../features/viewSlice";
 
 import { unlinkMachine, saveUnlockCount } from "../services/localLicenseMananger";
+import { track } from "../services/analytics";
 
 const styleModules = { ...buttonStyles, ...menuStyles, ...uiStyles };
 const cx = makeCx(styleModules);
@@ -58,7 +60,23 @@ const SideMenu = () => {
   const dispatch = useDispatch();
   const [version, setVersion] = useState("");
 
+  // The Diagnostics link is hidden until the version text is clicked 5 times
+  // in quick succession; it then stays visible until the app is restarted.
+  const [showDiagnosticsLink, setShowDiagnosticsLink] = useState(false);
+  const versionClicksRef = useRef({ count: 0, last: 0 });
+  const onVersionClick = () => {
+    const now = Date.now();
+    const clicks = versionClicksRef.current;
+    clicks.count = now - clicks.last < 1500 ? clicks.count + 1 : 1;
+    clicks.last = now;
+    if (clicks.count >= 5) {
+      clicks.count = 0;
+      setShowDiagnosticsLink(true);
+    }
+  };
+
   const onSignOut = () => {
+    track("menu_click", { item: "sign_out" });
     dispatch(showLoader(false));
     dispatch(setMenuOpen(false));
     unlinkMachine();
@@ -71,18 +89,29 @@ const SideMenu = () => {
   window.UNSAFELY_CALL_onSignOut = onSignOut;
 
   const onOpenPdfViewer = (mode) => {
+    track("menu_click", { item: "pdf_viewer", viewer: PDF_VIEWERS.find((v) => v.mode === mode)?.label ?? String(mode) });
     dispatch(setMenuOpen(false));
     dispatch(setMode(mode));
   };
 
   const onOpenSpeechBuilder = () => {
+    track("menu_click", { item: "speech_builder" });
     dispatch(setMenuOpen(false));
     dispatch(cancelMode());
   };
 
   const onOpenFileStorage = () => {
+    track("menu_click", { item: "file_storage" });
     dispatch(setMenuOpen(false));
     dispatch(setMode(eMode.FILE_STORAGE));
+  };
+
+  // Overlay rather than a mode change, so an open PDF viewer stays open
+  // underneath and the panel can report on it.
+  const onOpenDiagnostics = () => {
+    track("menu_click", { item: "diagnostics" });
+    dispatch(setMenuOpen(false));
+    dispatch(setGeneric({ key: "showDiagnostics", value: true }));
   };
 
   const inPdfViewer = PDF_VIEWERS.some(({ mode }) => mode === view.mode);
@@ -95,6 +124,7 @@ const SideMenu = () => {
   const speechBuilderExpired = speechBuilderLocked && unlockStates[0].trialDaysLeft === 0;
 
   const onCloseApp = () => {
+    track("menu_click", { item: "close_app" });
     if (window.electron && window.electron.ipcRenderer) {
       window.electron.ipcRenderer.send("close-app");
     } else {
@@ -126,7 +156,8 @@ const SideMenu = () => {
         <div className={cx("menu-container")} style={{ width: "100%" }}>
           <div style={{ padding: "0 10px" }}>
             {speechBuilderLocked ? (
-              <a className={cx("menu-row locked")} href={BUY_URL} target="_blank" rel="noopener noreferrer">
+              <a className={cx("menu-row locked")} href={BUY_URL} target="_blank" rel="noopener noreferrer"
+                onClick={() => track("menu_click", { item: "locked_unlock", viewer: "NDP3 Speech Builder" })}>
                 <img className={cx("menu-row-icon-90")} src={`./imgs/gui/add-template.png`} />
                 <LockedRowLabel cx={cx} name="NDP3® Speech Builder" />
                 <LockIcon cx={cx} />
@@ -152,7 +183,8 @@ const SideMenu = () => {
               const expired = locked && unlockStates[index + 1].trialDaysLeft === 0;
               if (locked) {
                 return (
-                  <a key={mode} className={cx("menu-row locked")} href={BUY_URL} target="_blank" rel="noopener noreferrer">
+                  <a key={mode} className={cx("menu-row locked")} href={BUY_URL} target="_blank" rel="noopener noreferrer"
+                    onClick={() => track("menu_click", { item: "locked_unlock", viewer: label })}>
                     <img src={`./imgs/gui/open-pdf.png`} />
                     <LockedRowLabel cx={cx} name={label} />
                     <LockIcon cx={cx} />
@@ -195,7 +227,16 @@ const SideMenu = () => {
             </button>
           )}
 
-          <div style={{ position: "absolute", padding: "20px", bottom: "80px", fontSize: "12px" }}>
+          {showDiagnosticsLink && (
+            <button className={cx("menu-storage-link")} style={{ bottom: "125px" }} onClick={onOpenDiagnostics}>
+              Diagnostics
+            </button>
+          )}
+
+          <div
+            style={{ position: "absolute", padding: "20px", bottom: "80px", fontSize: "12px", userSelect: "none" }}
+            onClick={onVersionClick}
+          >
             Version {version}
           </div>
         </div>

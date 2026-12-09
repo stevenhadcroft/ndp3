@@ -21,6 +21,7 @@ import {
 import DraggablePanel from "./DraggablePanel";
 import { getUser, createUser } from "../services/userMananger";
 import {linkMachine, unlinkMachine, saveUnlockCount} from '../services/localLicenseMananger';
+import { track } from '../services/analytics';
 import {validateKey, generateKey} from '../utils';
 import useDefaultTemplate from "../hooks/useDefaultTemplate";
 
@@ -59,6 +60,7 @@ const DialogueUser = () => {
         // Z4Z4M7
 
         if (!email){
+            track('sign_in', { result: 'missing_details' });
             Swal.fire({
                 title: 'Error!',
                 text: 'Please complete all details',
@@ -70,6 +72,7 @@ const DialogueUser = () => {
 
         //-----dev bypass: skip key validation and the login API entirely
         if (key === 'Cliff-Richard-Rocks'){
+            track('sign_in', { result: 'success', method: 'dev_bypass' });
             dispatch(resetCanvas());
             loadDefaultTemplate(false);
             dispatch(setMode(eMode.USER_ACTIVE))
@@ -83,6 +86,7 @@ const DialogueUser = () => {
         //-----check key (must match email) — also decodes the unlock number
         const keyResult = await validateKey(key, email);
         if (!keyResult){
+            track('sign_in', { result: 'invalid_key' });
             Swal.fire({
                 title: 'Error!',
                 text: 'Key not valid',
@@ -94,6 +98,7 @@ const DialogueUser = () => {
 
         //-----TEMP: bypass getUser() — a valid key signs the user in directly
         if (SKIP_SERVER_SIGN_IN){
+            track('sign_in', { result: 'success', method: 'key_only', unlock_count: keyResult.number });
             dispatch(resetCanvas());
             loadDefaultTemplate(false);
             dispatch(setMode(eMode.USER_ACTIVE))
@@ -110,6 +115,7 @@ const DialogueUser = () => {
         try {
             response = await getUser(data);
         } catch (error) {
+            track('sign_in', { result: 'server_error' });
             Swal.fire({
                 title: 'Error!',
                 text: error.message,
@@ -120,6 +126,7 @@ const DialogueUser = () => {
         }
 
         if (response.complete === 1 && response.approval === "approved") {
+            track('sign_in', { result: 'success', method: 'server', unlock_count: keyResult.number });
 
             //clear out old data
             dispatch(resetCanvas());
@@ -131,6 +138,7 @@ const DialogueUser = () => {
             dispatch(setUnlockCount(keyResult.number));
 
         } else if (response.complete === 1 && response.approval !== "approved") {
+            track('sign_in', { result: 'pending_approval' });
             dispatch(setMode(eMode.USER_OPTIONS))
             Swal.fire({
                 title: 'Account pending',
@@ -141,6 +149,7 @@ const DialogueUser = () => {
             })
 
         } else {
+            track('sign_in', { result: 'not_found' });
             Swal.fire({
                 title: 'Error!',
                 text: 'User not found or login detail incorrect',
@@ -162,6 +171,7 @@ const DialogueUser = () => {
         const passwordConfirm = inputRefRegisterPassword2.current.value;
 
         if (!key || !name || !email || !password){
+            track('register', { result: 'missing_details' });
             Swal.fire({
                 title: 'Error!',
                 text: 'Please complete all details',
@@ -173,6 +183,7 @@ const DialogueUser = () => {
 
         //-----check key (must match email)
         if (!(await validateKey(key, email))){
+            track('register', { result: 'invalid_key' });
             Swal.fire({
                 title: 'Error!',
                 text: 'Key not valid',
@@ -183,6 +194,7 @@ const DialogueUser = () => {
         }
 
         if (password !== passwordConfirm){
+            track('register', { result: 'password_mismatch' });
             Swal.fire({
                 title: 'Error!',
                 text: 'Passwords must be the same',
@@ -198,6 +210,7 @@ const DialogueUser = () => {
         createUser(data)
             .then((response) => {
                 console.log('response ', response);
+                track('register', { result: response.complete === 1 ? 'success' : 'rejected' });
                 if (response.complete === 1){
                     // setShow(eMode.USER_SIGN_IN);
                     Swal.fire({
@@ -219,6 +232,7 @@ const DialogueUser = () => {
                 }
             })
             .catch((error) => {
+                track('register', { result: 'server_error' });
                 Swal.fire({
                     title: 'Error!',
                     text: error.message,

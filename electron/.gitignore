@@ -28,3 +28,6 @@ src/pdf-viewer/docs/*
 *.sln
 *.sw?
 
+
+# Generated from .env by forge.config.js
+src/app-config.json

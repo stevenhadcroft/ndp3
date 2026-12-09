@@ -21,6 +21,7 @@ import {
 } from "../features/canvasSlice";
 import { cloneDeep, makeSVGgrabbable, makeSVGgrabbableReset } from "../utils";
 import html2canvas from "html2canvas";
+import { track } from "../services/analytics";
 
 import {
     getProjectList,
@@ -196,7 +197,7 @@ function DialogueProject({ mode }) {
     const onOverwriteConfirm = () => {
         const target = Object.assign({}, confirmOverwrite, { name: inputRef.current.value });
         setConfirmOverwrite(null);
-        saveProject(target);
+        saveProject(target, true);
     }
 
     const onCreateDirClick = () => {
@@ -217,6 +218,7 @@ function DialogueProject({ mode }) {
     const openProject = (file) => {
         console.log('openProject() file ', file);
         let data = window.LOCAL ? file.data : file;
+        track('project_load', { result: data ? 'success' : 'no_data', in_folder: file?.dirname ? 1 : 0 });
         if (data) {
             dispatch(cancelMode());
             dispatch(resetCanvas());
@@ -229,7 +231,7 @@ function DialogueProject({ mode }) {
         }
     };
 
-    const saveProject = (file) => {
+    const saveProject = (file, overwrite = false) => {
         // makeSVGgrabbable(view);
         dispatch(showLoader(true));
 
@@ -256,7 +258,14 @@ function DialogueProject({ mode }) {
                     data:projectData,
                     dirname:view.currentDir,
                     orientation:canvas.orientation
-                })
+                }).then(result => {
+                    track('project_save', {
+                        result: result?.success === false ? 'error' : 'success',
+                        overwrite: overwrite ? 1 : 0,
+                        in_folder: view.currentDir ? 1 : 0,
+                        images: projectData.imageData?.length ?? 0,
+                    });
+                }, () => track('project_save', { result: 'error' }));
 
                 if (view.mode === eMode.SAVE_BEFORE_NEW) {
                     dispatch(resetCanvas());

@@ -3,6 +3,18 @@ const { FuseV1Options, FuseVersion } = require('@electron/fuses');
 const { version } = require('./package.json');
 require('dotenv').config();
 
+// The packaged app must never contain .env: it holds build secrets (GitHub token,
+// Apple credentials). Instead, write the few PUBLIC values the app needs at runtime
+// to src/app-config.json, which main.js reads. Never add a secret to this file.
+require('fs').writeFileSync(
+  require('path').join(__dirname, 'src', 'app-config.json'),
+  JSON.stringify({
+    GITHUB_OWNER: process.env.GITHUB_OWNER || '',
+    GITHUB_REPO: process.env.GITHUB_REPO || '',
+    APTABASE_APP_KEY: process.env.APTABASE_APP_KEY || '',
+  }, null, 2) + '\n'
+);
+
 // Determine platform-specific name
 const isWindows = process.platform === 'win32';
 const appName = isWindows ? 'NDP3Digital' : 'NDP3 Digital';
@@ -45,6 +57,17 @@ module.exports = {
     name: appName, // Conditional: no spaces on Windows, spaces allowed on macOS
     executableName: 'NDP3 Digital',
     appBundleId: 'com.ndp3.app',
+
+    // Build-only files that must not ship inside the app. .env holds secrets;
+    // the rest are build tooling. Paths are relative to this folder.
+    ignore: [
+      /^\/\.env/,
+      /^\/\.gitignore$/,
+      /^\/forge\.config.*\.js$/,
+      /^\/scripts(\/|$)/,
+      /^\/entitlements\.plist$/,
+      /^\/icons(\/|$)/,
+    ],
 
     // WINDOWS - NEEDED ????§
     // ...existing config...

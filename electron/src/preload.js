@@ -7,6 +7,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   callPrintFunction: (htmlContent) => ipcRenderer.invoke('call-print', htmlContent),
   closeApp: () => ipcRenderer.send('close-app'),
   getVersion: () => ipcRenderer.invoke('get-version'),
+  getDiagnostics: () => ipcRenderer.invoke('get-diagnostics'),
+  // Anonymous analytics - see initAnalytics in main.js. Props: strings/numbers only.
+  trackEvent: (eventName, props) => ipcRenderer.send('aptabase:trackEvent', eventName, props),
   readPdfFile: (filename) => ipcRenderer.invoke('read-pdf-file', filename),
   // onUpdateAvailable: (callback) => ipcRenderer.on('update-available', callback),
   onUpdateProgress: (callback) => ipcRenderer.on('download-progress', callback),

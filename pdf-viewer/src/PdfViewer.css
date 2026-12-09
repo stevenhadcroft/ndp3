@@ -224,6 +224,13 @@
   height: auto;
 }
 
+/* Stand-in until the thumbnail is rendered (thumbnails load lazily) */
+.pdf-thumb-placeholder {
+  display: block;
+  width: 100%;
+  background: #fff;
+}
+
 .pdf-thumb-label {
   display: block;
   text-align: center;

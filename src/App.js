@@ -10,9 +10,11 @@ import Canvas from "./components/Canvas";
 import ToolBar from "./components/ToolBar";
 import Header from "./components/Header";
 import SideMenu from "./components/SideMenu";
+import DiagnosticsPanel from "./components/DiagnosticsPanel";
 import { Spinner } from "./components/UIkit/Spinner";
 import DialoguePanelManager from "./dialoguePanels/PanelManager";
 import { loadImageDirectoryData } from "./loaders";
+import { track } from "./services/analytics";
 
 // test accounts logins
 // N2WH-A76G-I3OA aaaa
@@ -47,6 +49,8 @@ const App = () => {
 			dispatch(setUserIsAuth(licence))
 			const unlockCount = loadUnlockCount();
 			dispatch(setUnlockCount(unlockCount))
+			// Automatic log-in at startup from the licence saved on this machine
+			track(licence ? 'login' : 'login_required', licence ? { method: 'saved_licence', unlock_count: unlockCount } : undefined);
 			if (!licence) {
 				dispatch(setMode(eMode.USER_OPTIONS));
 			} else {
@@ -73,6 +77,7 @@ const App = () => {
 			<Header />
 			<SideMenu />
 			<DialoguePanelManager />
+			{view.showDiagnostics && <DiagnosticsPanel />}
 			{view.showLoader && <Spinner />}
 		</div>
 	);

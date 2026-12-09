@@ -2,20 +2,61 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import * as pdfjsLib from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import workerPolyfillsSource from './polyfills.js?raw'
+import workerLogBridgeSource from './workerLogBridge.js?raw'
 import './PdfViewer.css'
 import { metaphone, PHONETIC_SYMBOLS } from './phonetics'
 import { printPdf } from './print'
+import { addLog, countError, setViewerState, handleWorkerMessage } from './diagnostics'
 
 // polyfills.js is only imported by main.jsx, which patches the main thread's
 // Uint8Array. pdf.js does its parsing inside pdf.worker.min.mjs, which runs in
 // its own module Worker global scope with its own Uint8Array - the main
 // thread's patch never reaches it. So wrap the real worker script in a blob
 // that applies the same polyfill first, then dynamically imports it.
+// workerLogBridge.js is prepended too, to forward worker warnings to the
+// Diagnostics panel (see diagnostics.js).
 const resolvedWorkerUrl = new URL(workerUrl, document.baseURI).href
-const workerBootstrap = `${workerPolyfillsSource}\nawait import(${JSON.stringify(resolvedWorkerUrl)});\n`
+const workerBootstrap = `${workerPolyfillsSource}\n${workerLogBridgeSource}\nawait import(${JSON.stringify(resolvedWorkerUrl)});\n`
 const wrappedWorkerUrl = URL.createObjectURL(new Blob([workerBootstrap], { type: 'text/javascript' }))
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = wrappedWorkerUrl
+
+// Each document gets its own worker, terminated when the document is closed
+// or switched, so everything the worker decoded is freed with it. We create
+// the Worker ourselves (rather than letting pdf.js do it) so we can listen for
+// the log messages from workerLogBridge.js. pdf.js's worker announces itself
+// with a 'ready' message once loaded; wait for that before handing the port
+// to pdf.js, or its first messages could arrive before the worker listens.
+function createPdfWorker() {
+  const rawWorker = new Worker(wrappedWorkerUrl, { type: 'module' })
+  rawWorker.addEventListener('message', handleWorkerMessage)
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('pdf.js worker did not start within 30s')), 30000)
+    const onMessage = (event) => {
+      if (event.data?.action !== 'ready') return
+      clearTimeout(timer)
+      rawWorker.removeEventListener('message', onMessage)
+      resolve(new pdfjsLib.PDFWorker({ port: rawWorker }))
+    }
+    rawWorker.addEventListener('message', onMessage)
+    rawWorker.addEventListener('error', (e) => {
+      clearTimeout(timer)
+      reject(new Error(`pdf.js worker failed to start: ${e.message || 'unknown error'}`))
+    })
+  })
+  return { rawWorker, ready }
+}
+
+// Largest decoded image pdf.js keeps at full size, in bytes (RGBA). Bigger
+// images are downscaled in the worker instead. 24 MiB is ~6.3 megapixels,
+// still more than the page canvas needs at normal zoom.
+const MAX_IMAGE_BYTES = 24 * 1024 * 1024
+
+// Cap on the main page canvas. Past this, render at a lower resolution and
+// let CSS scale it up rather than allocating a huge canvas.
+const MAX_CANVAS_PIXELS = 16 * 1024 * 1024
+
+const isCancelled = (err) => err?.name === 'RenderingCancelledException'
 
 // Under Electron the iframe is loaded via file://, where the browser's
 // fetch()/XHR can't reliably read local files from a nested frame. Instead,
@@ -58,7 +99,8 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
   const [pdfDoc, setPdfDoc]           = useState(null)
   const [, setNumPages]               = useState(0)
   const [currentPage, setCurrentPage] = useState(1)
-  const [thumbnails, setThumbnails]   = useState([])
+  const [thumbnails, setThumbnails]   = useState({}) // { [pageNum]: dataUrl }, filled lazily
+  const [thumbAspect, setThumbAspect] = useState(595 / 842) // width / height, from page 1
   const [zoom, setZoom]               = useState(1)
 
   const [sidebarW, setSidebarW]           = useState(() => {
@@ -89,6 +131,10 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
   const mainAreaRef    = useRef(null)
   const highlightRef   = useRef(null)
   const renderTaskRef  = useRef(null)
+  const renderSeqRef   = useRef(0)     // bumped per renderPage call; stale calls bail out
+  const shownPageRef   = useRef(null)  // page proxy last shown in the main view
+  const sidebarRef     = useRef(null)
+  const thumbsDoneRef  = useRef(new Set()) // pages whose thumbnail is rendered or in progress
   const currentPageRef = useRef(1)
   const zoomRef        = useRef(1)
   const searchInputRef = useRef(null)
@@ -96,21 +142,51 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
   useEffect(() => { currentPageRef.current = currentPage }, [currentPage])
   useEffect(() => { zoomRef.current = zoom }, [zoom])
 
-  // Load PDF
+  // Load PDF. On switch/unmount the document and its worker are destroyed,
+  // releasing everything decoded for it (previously the old document stayed
+  // alive for the life of the viewer).
   useEffect(() => {
     let cancelled = false
-    loadPdfSource(url, isElectron).then((source) => pdfjsLib.getDocument(source).promise).then(doc => {
-      if (cancelled) return
-      setPdfDoc(doc)
-      setNumPages(doc.numPages)
-      setCurrentPage(1)
-      setThumbnails([])
-      setZoom(1)
-      setPageTexts([])
-      setSearchResults([])
-      setSearchTerm('')
-    })
-    return () => { cancelled = true }
+    let loadingTask = null
+    const { rawWorker, ready } = createPdfWorker()
+    setViewerState({ url, docStatus: 'loading', numPages: 0, thumbnailsRendered: 0 })
+
+    Promise.all([loadPdfSource(url, isElectron), ready])
+      .then(([source, worker]) => {
+        if (cancelled) return null
+        const params = typeof source === 'string' ? { url: source } : source
+        loadingTask = pdfjsLib.getDocument({ ...params, worker, canvasMaxAreaInBytes: MAX_IMAGE_BYTES })
+        return loadingTask.promise
+      })
+      .then(doc => {
+        if (!doc || cancelled) return
+        thumbsDoneRef.current = new Set() // set before pdfDoc so the thumbnail effect sees it
+        setPdfDoc(doc)
+        setNumPages(doc.numPages)
+        setCurrentPage(1)
+        setThumbnails({})
+        setZoom(1)
+        setPageTexts([])
+        setSearchResults([])
+        setSearchTerm('')
+        setViewerState({ docStatus: 'loaded', numPages: doc.numPages, loadedAt: new Date().toISOString() })
+      })
+      .catch(err => {
+        if (cancelled) return
+        setViewerState({ docStatus: 'error' })
+        addLog('error', 'viewer', `Failed to load PDF: ${err?.message ?? err}`)
+      })
+
+    return () => {
+      cancelled = true
+      setPdfDoc(null)
+      Promise.resolve(loadingTask?.destroy())
+        .catch(() => {})
+        .finally(() => {
+          ready.then(worker => worker.destroy(), () => {})
+          rawWorker.terminate()
+        })
+    }
   }, [url, isElectron])
 
   // Extract text content from all pages
@@ -122,8 +198,15 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
       const texts = []
       for (let i = 1; i <= pdfDoc.numPages; i++) {
         if (cancelled) return
-        const page = await pdfDoc.getPage(i)
-        const content = await page.getTextContent()
+        let page, content
+        try {
+          page = await pdfDoc.getPage(i)
+          content = await page.getTextContent()
+        } catch (err) {
+          // The document is destroyed when switching/closing - just stop
+          if (!cancelled) addLog('error', 'viewer', `Text extraction failed on page ${i}: ${err?.message ?? err}`)
+          return
+        }
         const viewport = page.getViewport({ scale: 1 })
         texts.push({
           page: i,
@@ -255,63 +338,170 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [searchOpen])
 
-  // Render thumbnails
+  // Thumbnail placeholders take page 1's proportions until rendered
   useEffect(() => {
     if (!pdfDoc) return
     let cancelled = false
+    pdfDoc.getPage(1).then(page => {
+      if (cancelled) return
+      const vp = page.getViewport({ scale: 1 })
+      setThumbAspect(vp.width / vp.height)
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [pdfDoc])
 
-    async function buildThumbnails() {
-      const thumbs = []
-      for (let i = 1; i <= pdfDoc.numPages; i++) {
-        if (cancelled) return
-        const page     = await pdfDoc.getPage(i)
-        const viewport = page.getViewport({ scale: 1 })
-        const scale    = THUMB_W / viewport.width
-        const scaled   = page.getViewport({ scale })
+  // Render thumbnails lazily: only those scrolled into (or near) view, one
+  // at a time. Previously all pages were rendered up front, which decoded
+  // every image in the document at full size and kept it all in memory.
+  useEffect(() => {
+    const root = sidebarRef.current
+    if (!pdfDoc || !sidebarOpen || !root) return
+    let cancelled = false
+    let running = false
+    const visible = new Set()
+    const done = thumbsDoneRef.current
 
-        const canvas  = document.createElement('canvas')
-        canvas.width  = scaled.width
-        canvas.height = scaled.height
-        await page.render({ canvasContext: canvas.getContext('2d'), viewport: scaled }).promise
-
-        thumbs.push({ pageNum: i, dataUrl: canvas.toDataURL() })
-        if (!cancelled) setThumbnails([...thumbs])
+    async function processQueue() {
+      if (running) return
+      running = true
+      try {
+        while (!cancelled) {
+          const pending = [...visible].filter(n => !done.has(n))
+          if (pending.length === 0) break
+          const pageNum = Math.min(...pending)
+          done.add(pageNum)
+          let page = null
+          let canvas = null
+          try {
+            page = await pdfDoc.getPage(pageNum)
+            const viewport = page.getViewport({ scale: 1 })
+            const scaled   = page.getViewport({ scale: THUMB_W / viewport.width })
+            canvas = document.createElement('canvas')
+            canvas.width  = scaled.width
+            canvas.height = scaled.height
+            await page.render({ canvasContext: canvas.getContext('2d'), viewport: scaled }).promise
+            if (cancelled) {
+              done.delete(pageNum) // retry next time the panel is shown
+              break
+            }
+            const dataUrl = canvas.toDataURL()
+            setThumbnails(prev => ({ ...prev, [pageNum]: dataUrl }))
+          } catch (err) {
+            if (cancelled) {
+              done.delete(pageNum)
+              break
+            }
+            // Leave it marked done (blank placeholder) so a bad page
+            // can't be retried in a loop; move on to the next one.
+            if (!isCancelled(err)) {
+              countError('thumbnailErrors')
+              addLog('error', 'viewer', `Thumbnail ${pageNum} failed: ${err?.message ?? err}`)
+            }
+          } finally {
+            // Free the page's decoded images now that the thumbnail is a
+            // data URL. If the main view is rendering this page, pdf.js
+            // defers the cleanup until that render finishes.
+            page?.cleanup()
+            if (canvas) { canvas.width = 0; canvas.height = 0 }
+          }
+        }
+      } finally {
+        running = false
       }
     }
 
-    buildThumbnails()
-    return () => { cancelled = true }
-  }, [pdfDoc])
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const n = Number(entry.target.dataset.page)
+        if (entry.isIntersecting) visible.add(n)
+        else visible.delete(n)
+      }
+      processQueue()
+    }, { root, rootMargin: '600px 0px' })
+
+    root.querySelectorAll('[data-page]').forEach(el => observer.observe(el))
+
+    return () => {
+      cancelled = true
+      observer.disconnect()
+    }
+  }, [pdfDoc, sidebarOpen])
+
+  useEffect(() => {
+    setViewerState({ thumbnailsRendered: Object.keys(thumbnails).length })
+  }, [thumbnails])
 
   // Render main page at fit-height × zoom
   const renderPage = useCallback(async (doc, pageNum, zoomLevel) => {
     if (!doc || !mainCanvasRef.current || !mainAreaRef.current) return
+
+    // Several calls can arrive together (e.g. two effects on document load,
+    // bursts of resize events). Only the latest may touch the canvas: a stale
+    // call resizing it would wipe a render already in progress.
+    const seq = ++renderSeqRef.current
+    let page
+    try {
+      page = await doc.getPage(pageNum)
+    } catch (err) {
+      if (seq === renderSeqRef.current) addLog('error', 'viewer', `getPage(${pageNum}) failed: ${err?.message ?? err}`)
+      return
+    }
+    if (seq !== renderSeqRef.current || !mainCanvasRef.current || !mainAreaRef.current) return
 
     if (renderTaskRef.current) {
       renderTaskRef.current.cancel()
       renderTaskRef.current = null
     }
 
-    const page       = await doc.getPage(pageNum)
+    // Moving to a different page: free the previous page's decoded images.
+    // (Deferred by pdf.js until any render still using that page finishes.)
+    if (shownPageRef.current && shownPageRef.current !== page) {
+      shownPageRef.current.cleanup()
+    }
+    shownPageRef.current = page
+
     const naturalVp  = page.getViewport({ scale: 1 })
     const containerH = mainAreaRef.current.clientHeight - 16
     const fitScale   = containerH / naturalVp.height
     const scale      = fitScale * zoomLevel
+    const cssW       = naturalVp.width * scale
+    const cssH       = naturalVp.height * scale
+    // Render at device resolution, unless that would exceed the canvas cap
     const dpr        = window.devicePixelRatio || 1
-    const viewport   = page.getViewport({ scale: scale * dpr })
+    const outputScale = Math.min(dpr, Math.sqrt(MAX_CANVAS_PIXELS / (cssW * cssH)))
+    const viewport   = page.getViewport({ scale: scale * outputScale })
     const canvas     = mainCanvasRef.current
-    canvas.width     = viewport.width
-    canvas.height    = viewport.height
-    canvas.style.width  = (viewport.width / dpr) + 'px'
-    canvas.style.height = (viewport.height / dpr) + 'px'
+    canvas.width     = Math.floor(viewport.width)
+    canvas.height    = Math.floor(viewport.height)
+    canvas.style.width  = cssW + 'px'
+    canvas.style.height = cssH + 'px'
+
     const task = page.render({ canvasContext: canvas.getContext('2d'), viewport })
     renderTaskRef.current = task
-    task.promise.catch(() => {})
+    const started = performance.now()
+    setViewerState({
+      currentPage: pageNum,
+      zoom: zoomLevel,
+      canvas: { width: canvas.width, height: canvas.height, megapixels: +(canvas.width * canvas.height / 1e6).toFixed(1) },
+      lastRender: { page: pageNum, status: 'rendering' },
+    })
+    task.promise.then(() => {
+      setViewerState({ lastRender: { page: pageNum, status: 'ok', ms: Math.round(performance.now() - started) } })
+    }, (err) => {
+      if (isCancelled(err)) return
+      countError('renderErrors')
+      setViewerState({ lastRender: { page: pageNum, status: 'error', error: err?.message ?? String(err) } })
+      addLog('error', 'viewer', `Render of page ${pageNum} failed: ${err?.message ?? err}`)
+    }).finally(() => {
+      // Don't keep a finished task around: cancelling it later would
+      // re-run pdf.js's completion/abort logic for that page.
+      if (renderTaskRef.current === task) renderTaskRef.current = null
+    })
 
     // Size highlight overlay to match CSS size of canvas
     if (highlightRef.current) {
-      highlightRef.current.style.width  = (viewport.width / dpr) + 'px'
-      highlightRef.current.style.height = (viewport.height / dpr) + 'px'
+      highlightRef.current.style.width  = cssW + 'px'
+      highlightRef.current.style.height = cssH + 'px'
     }
   }, [])
 
@@ -504,16 +694,19 @@ export default function PdfViewer({ url, title, onMenu, docOptions, onSelectDoc,
       <div className="pdf-body">
         {sidebarOpen && (
           <>
-            <div className="pdf-sidebar" style={{ width: sidebarW }} tabIndex={0} onKeyDown={handleSidebarKeyDown}>
+            <div className="pdf-sidebar" ref={sidebarRef} style={{ width: sidebarW }} tabIndex={0} onKeyDown={handleSidebarKeyDown}>
               <div className="pdf-sidebar-inner" style={{ gridTemplateColumns: `repeat(${sidebarCols}, 1fr)` }}>
-                {thumbnails.map(({ pageNum, dataUrl }) => (
+                {Array.from({ length: numPages }, (_, i) => i + 1).map(pageNum => (
                   <div
                     key={pageNum}
+                    data-page={pageNum}
                     ref={pageNum === currentPage ? activeThumbRef : null}
                     className={`pdf-thumb${pageNum === currentPage ? ' active' : ''}`}
                     onClick={() => setCurrentPage(pageNum)}
                   >
-                    <img src={dataUrl} alt={`Page ${pageNum}`} />
+                    {thumbnails[pageNum]
+                      ? <img src={thumbnails[pageNum]} alt={`Page ${pageNum}`} />
+                      : <div className="pdf-thumb-placeholder" style={{ aspectRatio: thumbAspect }} />}
                     <span className="pdf-thumb-label">{pageNum}</span>
                   </div>
                 ))}

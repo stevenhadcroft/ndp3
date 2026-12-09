@@ -1,7 +1,7 @@
 {
   "name": "NDP3 Digital",
   "productName": "NDP3 Digital",
-  "version": "2.0.112",
+  "version": "2.0.113",
   "description": "NDP3 Digital",
   "main": "src/main.js",
   "scripts": {
@@ -23,6 +23,7 @@
   },
   "license": "MIT",
   "dependencies": {
+    "@aptabase/electron": "^0.3.1",
     "electron-log": "^5.4.2",
     "electron-squirrel-startup": "^1.0.1",
     "electron-updater": "^6.6.2",
